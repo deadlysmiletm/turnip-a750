@@ -10,6 +10,10 @@ on:
         description: Apply patches/ (off = stock Mesa baseline)
         type: boolean
         default: true
+      dxvk_gmem:
+        description: "DXVK/VKD3D: tiled (GMEM) rendering where it saves bandwidth instead of always sysmem (cooler, may cost FPS)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,6 +38,10 @@ jobs:
       - name: Apply patches
         if: inputs.patches
         run: for p in repo/patches/*.patch; do echo "== $p"; git -C mesa apply "../$p"; done
+
+      - name: Apply optional DXVK GMEM patch
+        if: inputs.dxvk_gmem
+        run: git -C mesa apply ../repo/patches/optional/dxvk-gmem.patch
 
       - name: Cross file
         run: |
@@ -81,6 +89,7 @@ jobs:
         run: |
           VER="$(cat mesa/VERSION)-$(git -C mesa rev-parse --short HEAD)"
           [ "${{ inputs.patches }}" = "true" ] || VER="$VER-stock"
+          if [ "${{ inputs.dxvk_gmem }}" = "true" ]; then VER="$VER-gmem"; fi
           VER="$VER-r${{ github.run_number }}"  # ponytail: unique tag when Mesa hasn't moved between builds
           echo "VER=$VER" >> "$GITHUB_ENV"
           mkdir pkg

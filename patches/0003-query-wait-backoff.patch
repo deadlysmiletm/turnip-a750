@@ -1,0 +1,31 @@
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index a982a577c..7a942fd28 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -622,11 +622,25 @@ wait_for_available(struct tu_device *device, struct tu_query_pool *pool,
+     * scheduler friendly way instead of busy polling once the patch has landed
+     * upstream. */
+    struct query_slot *slot = slot_address(pool, query);
++   uint64_t start = os_time_get_nano();
+    uint64_t abs_timeout = os_time_get_absolute_timeout(
+          WAIT_TIMEOUT * NSEC_PER_SEC);
+-   while(os_time_get_nano() < abs_timeout) {
++
++   /* turnip-a750: don't keep a CPU core at 100% while the GPU finishes.
++    * Spin for a short while (most waits end here), then sleep with an
++    * exponential backoff capped at 200us, so the extra latency is bounded.
++    */
++   const uint64_t spin_ns = 50 * 1000;
++   int64_t sleep_us = 10;
++   uint64_t now = start;
++   while (now < abs_timeout) {
+       if (query_is_available(slot))
+          return VK_SUCCESS;
++      if (now - start >= spin_ns) {
++         os_time_sleep(sleep_us);
++         sleep_us = MIN2(sleep_us * 2, 200);
++      }
++      now = os_time_get_nano();
+    }
+    return vk_error(device, VK_TIMEOUT);
+ }
