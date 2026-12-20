@@ -1,0 +1,22 @@
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index a5cd57dbe..bc26d5ab4 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -42,10 +42,14 @@
+             <option name="tu_emulate_alpha_to_coverage" value="true" />
+ 
+             <!--
+-                DX games almost always tend to prefer SYSMEM over GMEM, so we just hardcode
+-                this for DXVK and VKD3D-Proton.
++                turnip-a750 (optional dxvk_gmem build): upstream hardcodes
++                prefer_sysmem here, which renders every DXVK/VKD3D render pass
++                straight to DRAM. Faster in heavy-FS PC games, but it moves far
++                more data per frame (more heat and battery). Use the
++                bandwidth-estimating autotuner instead, which picks GMEM (tiled)
++                where it saves memory traffic. TU_AUTOTUNE_ALGO still overrides.
+             -->
+-            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++            <option name="tu_autotune_algorithm" value="bandwidth" />
+         </engine>
+         <engine engine_name_match="vkd3d">
+             <option name="tu_enable_softfloat32" value="true" />
