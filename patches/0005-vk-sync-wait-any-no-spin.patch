@@ -1,0 +1,61 @@
+turnip-a750: vulkan runtime: don't spin a CPU core in WAIT_ANY fallback
+
+KGSL has no native timeline syncobj, so turnip emulates timeline semaphores
+(vk_sync_timeline). That type has no wait_many(), so vkWaitSemaphores with
+VK_SEMAPHORE_WAIT_ANY_BIT on two or more timelines (and vkWaitForFences
+with waitAll=false across mixed sync types) falls back to a loop that polls
+every sync with a zero timeout until the deadline: 100% of one CPU core for
+the whole wait, plus one KGSL ioctl per point per iteration.
+
+Poll tightly for 50us (most waits end there), then sleep between polls with
+an exponential backoff from 10us to 200us, never past the deadline, and
+always poll once more before returning VK_TIMEOUT. Waits on a single sync,
+and WAIT_ALL waits, are unchanged.
+
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index f89327e7058..13a79a837f9 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -411,9 +411,19 @@ __vk_sync_wait_many(struct vk_device *device,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+       /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++       * not all the same type, there's nothing better we can do than poll.
++       *
++       * turnip-a750: this is hit by vkWaitSemaphores(WAIT_ANY) on two or
++       * more emulated timelines (KGSL has no native timeline syncobj). A pure
++       * spin keeps a CPU core at 100% for the whole wait, which costs battery
++       * and heat on phones. Poll tightly for a short while, since most waits
++       * end there, then sleep between polls with an exponential backoff
++       * capped at 200us, so the extra wake-up latency stays bounded.
+        */
+-      do {
++      const uint64_t spin_ns = 50 * 1000;
++      const uint64_t start_ns = os_time_get_nano();
++      uint64_t sleep_us = 10;
++      while (true) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+@@ -422,9 +432,18 @@ __vk_sync_wait_many(struct vk_device *device,
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+ 
+-      return VK_TIMEOUT;
++         const uint64_t now_ns = os_time_get_nano();
++         if (now_ns >= abs_timeout_ns)
++            return VK_TIMEOUT;
++
++         if (now_ns - start_ns >= spin_ns) {
++            /* Never sleep past the deadline; poll once more after it. */
++            const uint64_t remaining_us = (abs_timeout_ns - now_ns) / 1000;
++            os_time_sleep(MAX2(MIN2(sleep_us, remaining_us), 1));
++            sleep_us = MIN2(sleep_us * 2, 200);
++         }
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,
