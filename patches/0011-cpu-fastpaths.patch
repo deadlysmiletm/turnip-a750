@@ -1,0 +1,147 @@
+turnip-a750: CPU fast paths for redundant state updates
+
+- vkCmdBindVertexBuffers2: if no base/size changed (strides are dynamic
+  state and still go through the runtime), keep the current VB draw state
+  instead of allocating a new one and rewriting every bound slot.
+- vkCmdPushConstants2: if the pushed bytes equal what's already there, don't
+  mark the graphics constants dirty, so the next draw doesn't rebuild and
+  re-upload the const state of every stage. Pipeline binds dirty constants
+  themselves and compute dispatches always emit them.
+- Storage buffer descriptor writes: only clear the descriptors for a null
+  buffer; otherwise fdl6_buffer_view_init() fully writes each one anyway.
+
+The first two only help when an app (DXVK, vkd3d-proton, emulators) re-sends
+identical data, and cost a short compare otherwise. TU_A750_NO_FASTPATH=1
+turns both off. The descriptor change is exactly equivalent and has no switch.
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index b3e4eb1aaed..a7f4cfad7a4 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -160,6 +160,17 @@ tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
+    }
+ }
+ 
++/* turnip-a750: TU_A750_NO_FASTPATH=1 turns off this fork's CPU fast paths
++ * (skipping redundant vertex buffer and push constant updates).
++ */
++static inline bool
++tu_a750_fastpaths(void)
++{
++   static const bool disabled =
++      debug_get_bool_option("TU_A750_NO_FASTPATH", false);
++   return !disabled;
++}
++
+ template <chip CHIP>
+ static void
+ tu_clone_trace_range(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+@@ -4923,6 +4934,7 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs cs;
+ 
++   const uint32_t old_max_vbs_bound = cmd->state.max_vbs_bound;
+    cmd->state.max_vbs_bound = MAX2(
+       cmd->state.max_vbs_bound, firstBinding + bindingCount);
+ 
+@@ -4931,22 +4943,39 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+                                         pStrides);
+    }
+ 
+-   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
+-   cmd->state.vertex_buffers.iova =
+-      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
++   /* turnip-a750: rebinding the same buffers (common with translation layers
++    * and emulators) used to allocate a new VB draw state and rewrite every
++    * bound slot. Strides are dynamic state and handled above, so if no
++    * base/size changed, the current draw state is still exact. It is only
++    * reused when one was already built in this recording (size != 0).
++    */
++   bool changed = !tu_a750_fastpaths() ||
++                  cmd->state.max_vbs_bound != old_max_vbs_bound ||
++                  cmd->state.vertex_buffers.size == 0;
+ 
+    for (uint32_t i = 0; i < bindingCount; i++) {
+-      if (pBuffers[i] == VK_NULL_HANDLE) {
+-         cmd->state.vb[firstBinding + i].base = 0;
+-         cmd->state.vb[firstBinding + i].size = 0;
+-      } else {
++      uint64_t base = 0;
++      uint32_t size = 0;
++      if (pBuffers[i] != VK_NULL_HANDLE) {
+          struct tu_buffer *buf = tu_buffer_from_handle(pBuffers[i]);
+-         cmd->state.vb[firstBinding + i].base = vk_buffer_address(&buf->vk, pOffsets[i]);
+-         cmd->state.vb[firstBinding + i].size =
+-            vk_buffer_range(&buf->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
++         base = vk_buffer_address(&buf->vk, pOffsets[i]);
++         size = vk_buffer_range(&buf->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
++      }
++      if (cmd->state.vb[firstBinding + i].base != base ||
++          cmd->state.vb[firstBinding + i].size != size) {
++         cmd->state.vb[firstBinding + i].base = base;
++         cmd->state.vb[firstBinding + i].size = size;
++         changed = true;
+       }
+    }
+ 
++   if (!changed)
++      return;
++
++   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
++   cmd->state.vertex_buffers.iova =
++      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
++
+    for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
+       tu_cs_emit_regs(&cs,
+                       A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+@@ -5681,8 +5710,19 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+-   memcpy(reinterpret_cast<char *>(cmd->push_constants) + pPushConstantsInfo->offset,
+-          pPushConstantsInfo->pValues, pPushConstantsInfo->size);
++   char *dst = reinterpret_cast<char *>(cmd->push_constants) + pPushConstantsInfo->offset;
++
++   /* turnip-a750: pushing the same bytes again used to mark all graphics
++    * constants dirty, so the next draw rebuilt and re-uploaded the const
++    * state of every stage. Graphics pipeline binds dirty the constants
++    * themselves and compute dispatches always emit them, so identical data
++    * needs no new upload.
++    */
++   if (tu_a750_fastpaths() &&
++       memcmp(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size) == 0)
++      return;
++
++   memcpy(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
+    cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 83aceee8b3a..989ae34e793 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -1145,13 +1145,18 @@ write_buffer_descriptor_addr(const struct tu_device *device,
+    assert(!info->props.storage_8bit || (info->props.storage_16bit &&
+                                        info->props.has_isam_v));
+ 
+-   unsigned num_descriptors = 1 +
+-      COND(info->props.storage_16bit && !info->props.has_isam_v, 1) +
+-      COND(info->props.storage_8bit, 1);
+-   memset(dst, 0, num_descriptors * FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
+-
+-   if (!buffer_info || buffer_info->address == 0)
++   /* turnip-a750: only clear the descriptors for a null buffer. Otherwise
++    * every one of them is fully written (and cleared) by
++    * fdl6_buffer_view_init() below, so clearing first was wasted work on
++    * every storage buffer descriptor write.
++    */
++   if (!buffer_info || buffer_info->address == 0) {
++      unsigned num_descriptors = 1 +
++         COND(info->props.storage_16bit && !info->props.has_isam_v, 1) +
++         COND(info->props.storage_8bit, 1);
++      memset(dst, 0, num_descriptors * FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
+       return;
++   }
+ 
+    enum fdl_ssbo_emulation_mode ssbo_emulation_mode =
+       device->physical_device->compiler_options.enable_ssbo_emulation ?

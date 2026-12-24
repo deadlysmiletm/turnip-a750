@@ -21,6 +21,7 @@ Every `patches/*.patch` is applied on top of Mesa by the workflow (turn `patches
 | 0008 | Backport of Mesa MR !47371: LRZ (early depth rejection) stays on with sparse render-target setups such as RT0 + RT2. | none |
 | 0009 | Backport of Mesa MR !47417: correctness fix, disables LRZ writes when a later subpass drops color attachments (multi-subpass passes only). | none |
 | 0010 | Backport of Mesa MR !47740: pipelines share the shaders' constant state instead of copying it (~8.5 KB less per pipeline; avoids running out of memory mappings in games that create 100k+ pipelines). | none |
+| 0011 | CPU fast paths: rebinding identical vertex buffers or pushing identical push constants no longer rebuilds GPU state, and storage buffer descriptor writes skip a redundant clear. | `TU_A750_NO_FASTPATH=1` turns off the vertex buffer and push constant checks |
 
 The backports (0006-0010) are not merged upstream yet. They target current Mesa main; 0006 and 0010 don't apply to Mesa older than mid-December 2026. To leave any patch out, list its file name in the workflow's `skip_patches` input.
 
