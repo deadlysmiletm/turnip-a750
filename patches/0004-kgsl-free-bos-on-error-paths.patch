@@ -1,0 +1,82 @@
+turnip-a750: kgsl: free BOs on the error paths that leaked them
+
+- kgsl_bo_init(): when binding a lazily-allocated BO into its sparse VMA
+  fails, the BO (GPU memory + BO table slot) was never freed.
+  kgsl_bo_user_map() already frees on failure; kgsl_sparse_vma_map() didn't.
+- kgsl_sparse_vma_init(): the virtual BO leaked if GPUMEM_GET_INFO failed.
+  It also left dump_bo_list_idx at 0 instead of ~0, so a failing
+  kgsl_bo_user_map() -> kgsl_bo_finish() -> tu_dump_bo_del() popped from the
+  (usually empty) dump list and wrote through a garbage pointer.
+- kgsl_bo_init_dmabuf(): report the GPUOBJ_INFO errno, not the free's.
+
+Only error paths change. Normal allocations behave exactly as before.
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index dcd675a8d90..904314639b8 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -412,6 +412,12 @@ kgsl_bo_init(struct tu_device *dev,
+ 
+    if (lazy_vma) {
+       result = kgsl_sparse_vma_map(dev, lazy_vma, bo, 0);
++      /* turnip-a750: kgsl_bo_user_map() frees the BO when it fails, but
++       * kgsl_sparse_vma_map() does not, so the GPU memory and the BO slot
++       * used to leak here.
++       */
++      if (result != VK_SUCCESS)
++         kgsl_bo_finish(dev, bo);
+    } else if (flags & TU_BO_ALLOC_REPLAYABLE) {
+       result = kgsl_bo_user_map(dev, bo, client_iova);
+    }
+@@ -464,6 +470,8 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
+    ret = safe_ioctl(dev->physical_device->local_fd,
+                     IOCTL_KGSL_GPUOBJ_INFO, &info_req);
+    if (ret) {
++      /* turnip-a750: save errno before the free ioctl can overwrite it. */
++      const int error = errno;
+       struct kgsl_gpumem_free_id free_req = {
+          .id = req.id,
+       };
+@@ -471,7 +479,7 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
+                  &free_req);
+ 
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                       "Failed to get dma-buf info (%s)\n", strerror(errno));
++                       "Failed to get dma-buf info (%s)\n", strerror(error));
+    }
+ 
+    struct tu_bo* bo = tu_device_lookup_bo(dev, req.id);
+@@ -609,6 +617,12 @@ kgsl_sparse_vma_init(struct tu_device *dev,
+       .size = req.mmapsize,
+       .name = NULL,
+       .refcnt = 1,
++      /* turnip-a750: this BO is never added to the dump list. Without this,
++       * the index is 0, and if kgsl_bo_user_map() fails below,
++       * kgsl_bo_finish() -> tu_dump_bo_del() pops from the (usually empty)
++       * dump list and writes through a garbage pointer.
++       */
++      .dump_bo_list_idx = ~0u,
+       .shared_fd = -1,
+       .base = base,
+    };
+@@ -628,8 +642,19 @@ kgsl_sparse_vma_init(struct tu_device *dev,
+       ret = safe_ioctl(dev->physical_device->local_fd,
+                        IOCTL_KGSL_GPUMEM_GET_INFO, &info);
+       if (ret) {
++         /* turnip-a750: free the virtual BO instead of leaking it and its
++          * slot in the BO table.
++          */
++         const int error = errno;
++         struct kgsl_gpuobj_free free_req = {
++            .id = req.id,
++         };
++         memset(bo, 0, sizeof(*bo));
++         safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_FREE,
++                    &free_req);
++
+          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "GPUMEM_GET_INFO failed (%s)", strerror(errno));
++                          "GPUMEM_GET_INFO failed (%s)", strerror(error));
+       }
+ 
+       bo->iova = info.gpuaddr;
