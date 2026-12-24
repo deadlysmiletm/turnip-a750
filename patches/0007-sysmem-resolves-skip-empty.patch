@@ -1,0 +1,34 @@
+turnip-a750: backport of Mesa MR !43714 (tu: Don't flush for sysmem resolves if there are no resolves).
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43714
+
+With dynamic rendering (what DXVK and vkd3d-proton use), resolve_attachments is
+always set even when every slot is VK_ATTACHMENT_UNUSED, so every SYSMEM render
+pass ended with a CCU clean, a full cache invalidate and a WFI stall for nothing.
+DXVK/vkd3d passes are forced to SYSMEM by driconf, so this hits almost every pass.
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 90b067bdc63..39ed416a536 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2085,7 +2085,21 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
+                          struct tu_cs *cs,
+                          const struct tu_subpass *subpass)
+ {
++   /* Every slot can be UNUSED if there are no resolves. Don't pay the flushes
++    * below for an empty one.
++    */
++   bool any_resolves = false;
+    if (subpass->resolve_attachments) {
++      for (unsigned i = 0; i < subpass->resolve_count; i++) {
++         if (subpass->resolve_attachments[i].attachment !=
++             VK_ATTACHMENT_UNUSED) {
++            any_resolves = true;
++            break;
++         }
++      }
++   }
++
++   if (any_resolves) {
+       /* From the documentation for vkCmdNextSubpass, section 7.4 "Render Pass
+        * Commands":
+        *
