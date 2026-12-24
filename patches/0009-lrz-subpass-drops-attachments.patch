@@ -1,0 +1,62 @@
+turnip-a750: backport of Mesa MR !47417 (tu/lrz: Disable LRZ write when next subpass writes different attachments).
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47417
+
+Correctness fix: same case as a partial color write, but across subpasses of
+one render pass. Without it LRZ can reject fragments that the later subpass
+needed (missing geometry). Only affects multi-subpass render passes, which
+DXVK/vkd3d don't use; native Vulkan games and emulators can.
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 39ed416a536..87277d6ba30 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7895,6 +7895,34 @@ tu_CmdSetRenderingInputAttachmentIndicesKHR(
+ }
+ TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
+ 
++/* Returns true if some color attachment of a subpass before the given one
++ * isn't a color attachment of the given subpass.
++ */
++static bool
++tu_subpass_drops_color_attachments(const struct tu_render_pass *pass, const struct tu_subpass *subpass)
++{
++   for (const struct tu_subpass *prev = pass->subpasses; prev < subpass; prev++) {
++      for (uint32_t i = 0; i < prev->color_count; i++) {
++         const uint32_t a = prev->color_attachments[i].attachment;
++         if (a == VK_ATTACHMENT_UNUSED)
++            continue;
++
++         bool found = false;
++         for (uint32_t j = 0; j < subpass->color_count; j++) {
++            if (subpass->color_attachments[j].attachment == a) {
++               found = true;
++               break;
++            }
++         }
++
++         if (!found)
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ template <chip CHIP>
+ static void
+ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+@@ -7918,6 +7946,14 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+     */
+    if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
+       tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
++      return;
++   }
++
++   /* The same case as with TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE */
++   if (cmd->state.lrz.valid && !cmd->state.rp.lrz_write_disabled &&
++       tu_subpass_drops_color_attachments(cmd->state.pass, new_subpass)) {
++      tu_lrz_disable_write_for_rp(cmd, "Subpass without color attachments of earlier subpasses");
++      cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+    }
+ }
+ 
