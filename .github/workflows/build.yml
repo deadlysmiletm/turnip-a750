@@ -10,6 +10,10 @@ on:
         description: Apply patches/ (off = stock Mesa baseline)
         type: boolean
         default: true
+      skip_patches:
+        description: "Patch files to leave out, space-separated (e.g. 0006-early-preamble-workaround.patch)"
+        default: ""
+        required: false
 
 permissions:
   contents: write
@@ -42,7 +46,13 @@ jobs:
 
       - name: Apply patches
         if: inputs.patches
-        run: for p in repo/patches/*.patch; do echo "== $p"; git -C mesa apply "../$p"; done
+        env:
+          SKIP: ${{ inputs.skip_patches }}
+        run: |
+          for p in repo/patches/*.patch; do
+            if [[ " $SKIP " == *" $(basename "$p") "* ]]; then echo "-- skip $p"; continue; fi
+            echo "== $p"; git -C mesa apply "../$p"
+          done
 
       - name: Cross file
         run: |
