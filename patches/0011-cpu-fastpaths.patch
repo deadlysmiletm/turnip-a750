@@ -15,11 +15,11 @@ identical data, and cost a short compare otherwise. TU_A750_NO_FASTPATH=1
 turns both off. The descriptor change is exactly equivalent and has no switch.
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index b3e4eb1aaed..a7f4cfad7a4 100644
+index b3e4eb1aaed..38dfe7aaaea 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -160,6 +160,17 @@ tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
-    }
+@@ -4419,6 +4419,17 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
+    tu_trace_end_render_pass<CHIP>(cmd, false, NULL);
  }
  
 +/* turnip-a750: TU_A750_NO_FASTPATH=1 turns off this fork's CPU fast paths
@@ -34,8 +34,8 @@ index b3e4eb1aaed..a7f4cfad7a4 100644
 +}
 +
  template <chip CHIP>
- static void
- tu_clone_trace_range(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
 @@ -4923,6 +4934,7 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
     struct tu_cs cs;
