@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mesa_ref:
-        description: Mesa branch or tag (main = latest)
+        description: Mesa branch, tag or commit (main = latest; e.g. bb98606 rebuilds the r16 base)
         default: main
       patches:
         description: Apply patches/ (off = stock Mesa baseline)
@@ -29,7 +29,16 @@ jobs:
           path: repo
 
       - name: Get Mesa
-        run: git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git
+        env:
+          REF: ${{ inputs.mesa_ref }}
+        run: |
+          # Branch or tag: shallow clone. A commit hash can't be passed to
+          # --branch, so fall back to a blobless clone and check it out.
+          if ! git clone --depth 1 --branch "$REF" https://gitlab.freedesktop.org/mesa/mesa.git; then
+            rm -rf mesa
+            git clone --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git
+            git -C mesa checkout --detach "$REF"
+          fi
 
       - name: Apply patches
         if: inputs.patches
