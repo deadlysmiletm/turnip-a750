@@ -1,0 +1,21 @@
+turnip-a750: backport of Mesa MR !47371 (tu/lrz: compare written attachments against total_color_attachments).
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47371
+
+tu6_calc_blend_lrz() compared the written color attachments against the slot
+count including unused (VK_FORMAT_UNDEFINED) slots, so a pipeline writing every
+bound target of a sparse MRT setup (RT0 + RT2, common in D3D games) was treated
+as a partial write and LRZ writes were disabled for the rest of the render pass.
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 7ddec136fdc..6dd3c08aed1 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3307,7 +3307,7 @@ tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
+    if (written_color_attachments == 0)
+       return TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED;
+ 
+-   if (written_color_attachments < cb->attachment_count)
++   if (written_color_attachments < total_color_attachments)
+       return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
+ 
+    for (unsigned i = 0; i < cb->attachment_count; i++) {
